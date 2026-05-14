@@ -214,4 +214,7 @@ void output_destroy_texture(GLuint texture);
 /* Frame timing */
 int output_get_frame_timer_fd(struct output_state *output);
 
+/* Hotplug support */
+bool output_initialize_hotplug(struct output_state *output);
+
 #endif /* OUTPUT_H */

@@ -590,13 +590,9 @@ void event_loop_run(struct neowall_state *state) {
 
     while (atomic_load_explicit(&state->running, memory_order_acquire)) {
 
-        /* Handle new outputs that need initialization (reconnected displays) */
-        if (atomic_load_explicit(&state->outputs_need_init, memory_order_acquire)) {
-            log_info("New outputs detected, will be initialized by normal config load");
-            atomic_store_explicit(&state->outputs_need_init, false, memory_order_release);
-            /* Don't call config_reload here - it causes deadlock on startup */
-            /* Outputs will be initialized through the normal config_load path */
-        }
+        /* Note: outputs_need_init flag is handled after dispatch_events below.
+         * New outputs created during dispatch need their geometry/mode/done
+         * events processed before we can initialize them. */
 
         /* Prepare for reading events via compositor backend */
         if (ops && ops->prepare_events) {
@@ -834,6 +830,78 @@ void event_loop_run(struct neowall_state *state) {
                 log_error("Compositor error detected (code %d), exiting", display_error);
                 atomic_store_explicit(&state->running, false, memory_order_release);
                 break;
+            }
+        }
+
+        /* Handle hotplugged outputs that need full initialization.
+         * The registry_handle_global callback (fired during dispatch_events)
+         * creates a bare output_state and sets outputs_need_init.  We must:
+         *   1. Sync to receive geometry/mode/done events for the new output
+         *      (these are for the wl_output itself, not the layer surface)
+         *   2. Create compositor surface + EGL surface (output_initialize_hotplug
+         *      internally syncs again to receive the layer-surface configure)
+         *   3. Apply wallpaper config from an existing output
+         *
+         * The write lock is held across the entire enumeration + init sequence.
+         * This is safe because the only concurrent readers are signal handlers
+         * (which set atomic flags, never traverse the list) and the render path
+         * (which runs in this same thread after we return).  Preload threads
+         * access per-output fields, not the linked list itself.
+         */
+        if (atomic_load_explicit(&state->outputs_need_init, memory_order_acquire)) {
+
+            /* Sync with compositor to receive wl_output geometry events */
+            if (ops && ops->sync) {
+                ops->sync(backend_data);
+            }
+
+            /* Find uninitialized outputs and bring them online.
+             * Clear the flag only once every pending output is initialized;
+             * a partial failure leaves the flag set so we retry next iteration. */
+            bool any_pending = false;
+            pthread_rwlock_wrlock(&state->output_list_lock);
+            for (struct output_state *check = state->outputs; check != NULL; check = check->next) {
+                if (!check->native_output || check->compositor_surface) {
+                    continue;
+                }
+
+                const char *out_name = check->connector_name[0] ? check->connector_name :
+                                      (check->model[0] ? check->model : "unknown");
+                log_info("Bringing up hotplugged output: %s", out_name);
+
+                if (!output_initialize_hotplug(check)) {
+                    log_error("Failed to initialize hotplugged output %s", out_name);
+                    any_pending = true;
+                    continue;
+                }
+
+                /* Copy wallpaper config from an already-initialized output */
+                bool config_applied = false;
+                for (struct output_state *ref = state->outputs; ref != NULL; ref = ref->next) {
+                    if (ref == check || !ref->compositor_surface ||
+                        ref->compositor_surface->egl_surface == EGL_NO_SURFACE) {
+                        continue;
+                    }
+
+                    output_apply_config(check, ref->config);
+                    config_applied = true;
+                    log_info("Applied config from '%s' to new output '%s'",
+                             ref->connector_name[0] ? ref->connector_name : ref->model,
+                             out_name);
+                    break;
+                }
+
+                if (!config_applied) {
+                    log_warn("No initialized output available to copy config from; "
+                             "new output '%s' will use its default config", out_name);
+                }
+
+                check->needs_redraw = true;
+            }
+            pthread_rwlock_unlock(&state->output_list_lock);
+
+            if (!any_pending) {
+                atomic_store_explicit(&state->outputs_need_init, false, memory_order_release);
             }
         }
 

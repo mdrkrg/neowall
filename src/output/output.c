@@ -1536,3 +1536,82 @@ int output_get_frame_timer_fd(struct output_state *output) {
     }
     return output->frame_timer_fd;
 }
+
+/**
+ * Initialize a hotplugged output with full rendering pipeline.
+ *
+ * Called from the event loop when a new display is connected after
+ * initial startup. Creates the compositor surface, syncs with the
+ * compositor to receive configure events, creates the EGL surface,
+ * and configures vsync / frame timing.
+ *
+ * The caller should apply a wallpaper config (via output_apply_config)
+ * after this returns true to load the actual wallpaper/shader.
+ *
+ * Returns true on success, false on failure.
+ */
+bool output_initialize_hotplug(struct output_state *output) {
+    if (!output || !output->state) {
+        log_error("output_initialize_hotplug: invalid parameters");
+        return false;
+    }
+
+    if (!output->native_output) {
+        log_error("output_initialize_hotplug: output has no native_output handle");
+        return false;
+    }
+
+    if (output->compositor_surface) {
+        log_debug("output_initialize_hotplug: output already has compositor surface, skipping");
+        return true;
+    }
+
+    struct neowall_state *state = output->state;
+    const char *name = output->connector_name[0] ? output->connector_name :
+                       (output->model[0] ? output->model : "unknown");
+
+    log_info("Initializing hotplugged output: %s", name);
+
+    /* Step 1: Create compositor surface (layer shell / fallback) */
+    if (!output_configure_compositor_surface(output)) {
+        log_error("Failed to create compositor surface for hotplugged output %s", name);
+        return false;
+    }
+
+    /* Step 2: Sync with compositor to receive configure events.
+     * The configure callback sets output->logical_width/height and
+     * triggers output_apply_render_size() which sets output->width/height. */
+    struct compositor_backend *backend = state->compositor_backend;
+    if (backend && backend->ops && backend->ops->sync) {
+        if (!backend->ops->sync(backend->data)) {
+            log_error("Failed to sync with compositor for output %s", name);
+            return false;
+        }
+    }
+
+    /* Step 3: Verify dimensions are valid after sync */
+    if (output->width <= 0 || output->height <= 0) {
+        log_error("Output %s has invalid dimensions after sync: %dx%d",
+                  name, output->width, output->height);
+        return false;
+    }
+
+    log_info("Hotplugged output %s dimensions: %dx%d (logical %dx%d, scale %d)",
+             name, output->width, output->height,
+             output->logical_width, output->logical_height, output->scale);
+
+    /* Step 4: Create EGL surface for GPU rendering */
+    if (!output_create_egl_surface(output)) {
+        log_error("Failed to create EGL surface for hotplugged output %s", name);
+        return false;
+    }
+
+    /* Step 5: Configure vsync and frame timing */
+    output_configure_vsync(output);
+    output_configure_frame_timer(output);
+
+    output->needs_redraw = true;
+
+    log_info("Hotplugged output %s fully initialized and ready for rendering", name);
+    return true;
+}
